@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
+from app.repositories.campaign_messages_repository import campaign_messages_repository
 from app.repositories.campaigns_repository import campaigns_repository
 from app.schemas.campaign import (
     CampaignAttachLeadsRequest,
@@ -12,6 +13,8 @@ from app.schemas.campaign import (
     ReplyRuleCreate,
     ReplyRuleResponse,
 )
+from app.schemas.send import SendOnePendingRequest, SendOnePendingResponse
+from app.services.whatsapp import whatsapp_service
 
 
 router = APIRouter()
@@ -110,3 +113,94 @@ def list_campaign_messages(campaign_id: str):
         raise HTTPException(status_code=404, detail="Campanha não encontrada")
 
     return campaigns_repository.list_campaign_messages(campaign_id)
+
+
+@router.post("/{campaign_id}/send-one-pending", response_model=SendOnePendingResponse)
+async def send_one_pending_message(
+    campaign_id: str,
+    payload: SendOnePendingRequest,
+):
+    campaign = campaigns_repository.get_campaign(campaign_id)
+
+    if campaign is None:
+        raise HTTPException(status_code=404, detail="Campanha não encontrada")
+
+    message = campaign_messages_repository.get_next_pending_message(
+        campaign_id=campaign_id,
+        force_send=payload.force_send,
+    )
+
+    if message is None:
+        return {
+            "campaign_id": campaign_id,
+            "campaign_message_id": None,
+            "status": "no_pending_message",
+            "dry_run": payload.dry_run,
+            "error_message": "Nenhuma mensagem pending encontrada para envio.",
+        }
+
+    if payload.dry_run:
+        return {
+            "campaign_id": campaign_id,
+            "campaign_message_id": message["campaign_message_id"],
+            "status": "dry_run",
+            "dry_run": True,
+            "phone": message["phone"],
+            "lead_name": message["lead_name"],
+            "step_code": message["step_code"],
+            "message_variant": message["message_variant"],
+            "scheduled_at": message["scheduled_at"],
+            "message_text": message["message_text"],
+        }
+
+    try:
+        result = await whatsapp_service.send_text_message(
+            to_phone=message["phone"],
+            message=message["message_text"],
+        )
+
+        whatsapp_message_id = None
+
+        if result.get("messages"):
+            whatsapp_message_id = result["messages"][0].get("id")
+
+        campaign_messages_repository.mark_sent(
+            campaign_message_id=message["campaign_message_id"],
+            whatsapp_message_id=whatsapp_message_id,
+        )
+
+        return {
+            "campaign_id": campaign_id,
+            "campaign_message_id": message["campaign_message_id"],
+            "status": "sent",
+            "dry_run": False,
+            "phone": message["phone"],
+            "lead_name": message["lead_name"],
+            "step_code": message["step_code"],
+            "message_variant": message["message_variant"],
+            "scheduled_at": message["scheduled_at"],
+            "message_text": message["message_text"],
+            "whatsapp_message_id": whatsapp_message_id,
+        }
+
+    except Exception as exc:
+        error_message = str(exc)
+
+        campaign_messages_repository.mark_failed(
+            campaign_message_id=message["campaign_message_id"],
+            error_message=error_message,
+        )
+
+        return {
+            "campaign_id": campaign_id,
+            "campaign_message_id": message["campaign_message_id"],
+            "status": "failed",
+            "dry_run": False,
+            "phone": message["phone"],
+            "lead_name": message["lead_name"],
+            "step_code": message["step_code"],
+            "message_variant": message["message_variant"],
+            "scheduled_at": message["scheduled_at"],
+            "message_text": message["message_text"],
+            "error_message": error_message,
+        }
